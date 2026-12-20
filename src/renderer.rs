@@ -165,7 +165,7 @@ pub fn launch(
 fn run() -> Result<()> {
     let mut input = BufReader::new(io::stdin());
     let start: Start = serde_json::from_str(&read_message(&mut input)?.ok_or("缺少启动请求")?)?;
-    let page = input::page(&start.address)?;
+    let page = input::launch_page(&start.address)?;
     let ssh = owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, start.ssh_pid) })?;
     let closed = Signal::new()?;
     let pages = Mailbox::new()?;
@@ -176,7 +176,7 @@ fn run() -> Result<()> {
             let Ok(address) = serde_json::from_str::<String>(&line) else {
                 break;
             };
-            let Ok(page) = input::page(&address) else {
+            let Ok(page) = input::launch_page(&address) else {
                 break;
             };
             if queue.send(page).is_err() {
@@ -194,7 +194,7 @@ fn run() -> Result<()> {
     let handles = [ssh.as_raw_handle(), closed.handle()];
     let mut last = None;
     let result = browser::open(
-        &start,
+        Some(&start),
         &handles,
         &page,
         &pages,

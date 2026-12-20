@@ -54,7 +54,7 @@ export function renderTunnels(view, colors, button) {
   const visible = view.routes.filter(item => all || item.machine === view.machine);
   const toggle = (value, cx) => { view.allRoutes = value; view.confirm = null; cx.notify(); };
   const controls = h_flex().items_center().flex_wrap().gap(5)
-    .child(button("this-host", "当前主机", cx => toggle(false, cx), !all))
+    .when(Boolean(view.machine), el => el.child(button("this-host", "当前主机", cx => toggle(false, cx), !all)))
     .child(button("all-hosts", "全部主机", cx => toggle(true, cx), all))
     .child(button("refresh-routes", "刷新", cx => view.request("list", null, cx)));
   if (view.routes.some(item => item.state !== "disconnected")) {

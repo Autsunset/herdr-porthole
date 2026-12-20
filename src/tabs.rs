@@ -6,11 +6,13 @@ pub enum Action {
     Draft,
     New(url::Url),
     Popup(Popup),
-    ClosePopup(u64),
+    CloseTab(u64),
     Close,
-    Select(usize),
+    Select(u64),
+    Move(u64, u64),
     Cycle(bool),
     Update,
+    Changed(u64),
     Visited(String),
     Bookmark,
     Tools,
@@ -29,7 +31,11 @@ thread_local! {
 pub fn emit(action: Action) {
     let queued = PENDING.with_borrow(|queue| {
         queue.len() < 64
-            && !(matches!(action, Action::Update) && matches!(queue.back(), Some(Action::Update)))
+            && match (&action, queue.back()) {
+                (Action::Update, Some(Action::Update)) => false,
+                (Action::Changed(id), Some(Action::Changed(last))) => id != last,
+                _ => true,
+            }
     });
     if queued {
         PENDING.with_borrow_mut(|queue| queue.push_back(action));
@@ -89,22 +95,22 @@ impl Drop for Popup {
 pub struct Page {
     pub events: toolbar::Events,
     controller: Controller,
-    id: u64,
     opener: Option<u64>,
     prompted: bool,
 }
 
 impl Page {
+    #[cfg(test)]
     pub fn create(env: &ICoreWebView2Environment, hwnd: HWND, handles: &[HANDLE]) -> Result<Self> {
-        Self::create_for(env, hwnd, handles, None)
+        Self::create_for(env, hwnd, handles, next_id(), None)
     }
     fn create_for(
         env: &ICoreWebView2Environment,
         hwnd: HWND,
         handles: &[HANDLE],
+        id: u64,
         opener: Option<u64>,
     ) -> Result<Self> {
-        let id = NEXT_PAGE.replace(NEXT_PAGE.get() + 1);
         let controller = attach(env, hwnd, handles)?;
         let web = unsafe { controller.0.CoreWebView2()? };
         let events = toolbar::Events::subscribe(hwnd, &controller.0, &web, id, opener.is_some())?;
@@ -114,7 +120,6 @@ impl Page {
         Ok(Self {
             events,
             controller,
-            id,
             opener,
             prompted: false,
         })
@@ -122,6 +127,8 @@ impl Page {
     fn hide(&self, suspend: bool) {
         unsafe {
             let _ = self.controller.0.SetIsVisible(false);
+            // A suspended renderer may defer memory pressure until it resumes.
+            memory_target(&self.events.web, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
             if suspend && let Ok(control) = self.events.web.cast::<ICoreWebView2_3>() {
                 let _ = control
                     .TrySuspend(&TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(()))));
@@ -149,12 +156,42 @@ impl Page {
     }
 }
 
+fn next_id() -> u64 {
+    NEXT_PAGE.replace(NEXT_PAGE.get() + 1)
+}
+
+struct Tab {
+    id: u64,
+    page: Option<Page>,
+    label: Rc<[u16]>,
+    draft: String,
+}
+
+impl Tab {
+    fn blank() -> Self {
+        Self {
+            id: next_id(),
+            page: None,
+            label: wide("新标签页").into(),
+            draft: String::new(),
+        }
+    }
+    fn opened(id: u64, page: Page) -> Self {
+        Self {
+            id,
+            label: wide(page.label()).into(),
+            page: Some(page),
+            draft: String::new(),
+        }
+    }
+}
+
 pub struct Deck<'a> {
     hwnd: HWND,
     environment: &'a ICoreWebView2Environment,
     handles: &'a [HANDLE],
     library: &'a mut Library,
-    pages: Vec<Option<Page>>,
+    pages: Vec<Tab>,
     active: usize,
     tools: actions::Tools,
 }
@@ -181,7 +218,10 @@ impl<'a> Deck<'a> {
         self.tools.scope = scope;
     }
     fn active(&self) -> Option<&Page> {
-        self.pages.get(self.active).and_then(Option::as_ref)
+        self.pages.get(self.active)?.page.as_ref()
+    }
+    fn index(&self, id: u64) -> Option<usize> {
+        self.pages.iter().position(|tab| tab.id == id)
     }
     #[cfg(test)]
     pub fn wait_for_title(&mut self, title: &str) -> Result<()> {
@@ -221,14 +261,21 @@ impl<'a> Deck<'a> {
         }
         pump(self.handles, Some(Duration::from_secs(2)), || CLOSING.get())
     }
-    fn suspend(&self) {
-        CONTROLLER.take();
+    fn suspend(&mut self) {
+        let Some(tab) = self.pages.get_mut(self.active) else {
+            return;
+        };
+        if tab.page.is_none() {
+            tab.draft = toolbar::address_text(self.hwnd);
+            return;
+        }
+        let id = tab.id;
         if let Some(page) = self.active() {
             let has_child = self
                 .pages
                 .iter()
-                .flatten()
-                .any(|child| child.opener == Some(page.id));
+                .filter_map(|tab| tab.page.as_ref())
+                .any(|child| child.opener == Some(id));
             page.hide(!has_child && page.opener.is_none());
         }
     }
@@ -241,13 +288,20 @@ impl<'a> Deck<'a> {
         }
         self.active = index;
         if let Some(page) = self.active() {
-            CONTROLLER.set(Some(page.controller.0.clone()));
             unsafe {
-                if let Ok(control) = page.events.web.cast::<ICoreWebView2_3>() {
-                    let _ = control.Resume();
+                // A fresh controller was already sized and made visible by create_for.
+                if CONTROLLER.with_borrow(|active| active.as_ref() != Some(&page.controller.0)) {
+                    CONTROLLER.set(Some(page.controller.0.clone()));
+                    memory_target(
+                        &page.events.web,
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+                    );
+                    if let Ok(control) = page.events.web.cast::<ICoreWebView2_3>() {
+                        let _ = control.Resume();
+                    }
+                    resize_page(self.hwnd, &page.controller.0);
+                    page.controller.0.SetIsVisible(IsIconic(self.hwnd) == 0)?;
                 }
-                resize(self.hwnd);
-                page.controller.0.SetIsVisible(true)?;
                 let _ = page
                     .controller
                     .0
@@ -256,26 +310,36 @@ impl<'a> Deck<'a> {
             toolbar::sync(self.hwnd, &page.events)?;
         } else {
             CONTROLLER.take();
-            toolbar::draft(self.hwnd);
+            toolbar::draft(self.hwnd, &self.pages[index].draft);
         }
         Ok(())
     }
     pub fn add(&mut self, url: url::Url) -> Result<()> {
+        if url.as_str() == "about:blank" {
+            return self.perform(Action::Draft);
+        }
         if self.pages.len() >= 32 && self.active().is_some() {
             return Err("单个窗口最多 32 个标签".into());
         }
-        self.suspend();
-        let page = Page::create(self.environment, self.hwnd, self.handles)?;
+        let draft = self
+            .pages
+            .get(self.active)
+            .filter(|tab| tab.page.is_none())
+            .map(|tab| tab.id);
+        let id = draft.unwrap_or_else(next_id);
+        let page = Page::create_for(self.environment, self.hwnd, self.handles, id, None)?;
         unsafe {
             page.events
                 .web
                 .Navigate(PCWSTR(wide(url.as_str()).as_ptr()))?;
         }
-        if self.pages.get(self.active).is_some_and(Option::is_none) {
-            self.pages[self.active] = Some(page);
+        // Keep the previous page visible while the next controller is being created.
+        self.suspend();
+        if draft.is_some() {
+            self.pages[self.active] = Tab::opened(id, page);
         } else {
             self.active = self.pages.len();
-            self.pages.push(Some(page));
+            self.pages.push(Tab::opened(id, page));
         }
         self.activate(self.active)
     }
@@ -283,9 +347,11 @@ impl<'a> Deck<'a> {
         if self.pages.len() >= 32 || CLOSING.get() {
             return Ok(());
         }
-        let Some(parent) = self.pages[self.active]
-            .as_mut()
-            .filter(|page| page.id == popup.opener)
+        let Some(parent) = self
+            .pages
+            .get_mut(self.active)
+            .filter(|tab| tab.id == popup.opener)
+            .and_then(|tab| tab.page.as_mut())
         else {
             return Ok(());
         };
@@ -313,16 +379,18 @@ impl<'a> Deck<'a> {
             }
             parent.prompted = false;
         }
+        let id = next_id();
         let child = Page::create_for(
             self.environment,
             self.hwnd,
             self.handles,
+            id,
             Some(popup.opener),
         )?;
         unsafe {
             popup.request.SetNewWindow(&child.events.web)?;
         }
-        self.pages.push(Some(child));
+        self.pages.push(Tab::opened(id, child));
         self.activate(self.pages.len() - 1)?;
         drop(popup);
         Ok(())
@@ -343,62 +411,61 @@ impl<'a> Deck<'a> {
             return Ok(());
         }
         CONTROLLER.take();
-        let opener = self.pages.remove(index).and_then(|page| page.opener);
+        let opener = self.pages.remove(index).page.and_then(|page| page.opener);
         self.active = opener
-            .and_then(|id| {
-                self.pages
-                    .iter()
-                    .position(|page| page.as_ref().is_some_and(|page| page.id == id))
-            })
+            .and_then(|id| self.index(id))
             .unwrap_or_else(|| index.min(self.pages.len() - 1));
-        if self.pages.iter().all(Option::is_none) {
-            CLOSING.set(true);
-            return Ok(());
-        }
         self.activate(self.active)
     }
     fn perform(&mut self, action: Action) -> Result<()> {
         match action {
             Action::Draft => {
-                if let Some(index) = self.pages.iter().position(Option::is_none) {
-                    return self.activate(index);
-                }
                 if self.pages.len() < 32 {
-                    self.pages.push(None);
+                    self.pages.push(Tab::blank());
                     self.activate(self.pages.len() - 1)?;
                 }
             }
             Action::New(url) => {
-                if self.pages.len() < 32 || self.active().is_none() {
-                    self.add(url)?;
+                if (self.pages.len() < 32 || self.active().is_none())
+                    && let Err(error) = self.add(url)
+                {
+                    self.recover(error)?;
                 }
             }
             Action::Close => self.close()?,
             Action::Popup(popup) => {
                 if let Err(error) = self.popup(popup) {
-                    if !CLOSING.get()
-                        && self.handles.iter().all(|handle| unsafe {
-                            windows_sys::Win32::System::Threading::WaitForSingleObject(*handle, 0)
-                                == WAIT_TIMEOUT
-                        })
-                    {
-                        self.activate(self.active)?;
-                        actions::warn(self.hwnd, &format!("无法打开新标签：{error}"));
-                    } else {
-                        return Err(error);
-                    }
+                    self.recover(error)?;
                 }
             }
-            Action::ClosePopup(id) => {
-                if let Some(index) = self.pages.iter().position(|entry| {
-                    entry
-                        .as_ref()
-                        .is_some_and(|page| page.id == id && page.opener.is_some())
-                }) {
+            Action::CloseTab(id) => {
+                if let Some(index) = self.index(id) {
                     self.close_at(index)?;
                 }
             }
-            Action::Select(index) => self.activate(index)?,
+            Action::Select(id) => {
+                if let Some(index) = self.index(id)
+                    && index != self.active
+                {
+                    self.activate(index)?;
+                }
+            }
+            Action::Move(id, target) => {
+                if let (Some(from), Some(to)) = (self.index(id), self.index(target)) {
+                    let active = self.pages[self.active].id;
+                    let moved = self.pages.remove(from);
+                    self.pages.insert(to, moved);
+                    self.active = self.index(active).unwrap();
+                }
+            }
+            Action::Changed(id) => {
+                if let Some(index) = self.index(id) {
+                    let tab = &mut self.pages[index];
+                    if let Some(page) = &tab.page {
+                        tab.label = wide(page.label()).into();
+                    }
+                }
+            }
             Action::Cycle(reverse) => {
                 let count = self.pages.len();
                 self.activate((self.active + if reverse { count - 1 } else { 1 }) % count)?;
@@ -442,11 +509,7 @@ impl<'a> Deck<'a> {
                 let labels = self
                     .pages
                     .iter()
-                    .map(|page| {
-                        page.as_ref()
-                            .map(Page::label)
-                            .unwrap_or_else(|| "新标签".to_owned())
-                    })
+                    .map(|tab| String::from_utf16_lossy(&tab.label[..tab.label.len() - 1]))
                     .collect::<Vec<_>>();
                 if let Some(index) = pick(self.hwnd, &labels, "", Some(self.active))? {
                     self.activate(index)?;
@@ -473,25 +536,30 @@ impl<'a> Deck<'a> {
         }
         Ok(())
     }
+    fn recover(&mut self, error: Box<dyn std::error::Error>) -> Result<()> {
+        if CLOSING.get()
+            || self.handles.iter().any(|handle| unsafe {
+                windows_sys::Win32::System::Threading::WaitForSingleObject(*handle, 0)
+                    != WAIT_TIMEOUT
+            })
+        {
+            return Err(error);
+        }
+        self.activate(self.active)?;
+        actions::warn(self.hwnd, &format!("无法打开新标签：{error}"));
+        Ok(())
+    }
     fn redraw(&self, report: &mut impl FnMut(u32, Option<url::Url>, u32)) {
         let mut pid = 0;
-        let mut count = 0;
+        if let Some(page) = self.pages.iter().find_map(|tab| tab.page.as_ref()) {
+            unsafe {
+                let _ = page.events.web.BrowserProcessId(&mut pid);
+            }
+        }
         let labels = self
             .pages
             .iter()
-            .map(|entry| {
-                if let Some(page) = entry {
-                    count += 1;
-                    if pid == 0 {
-                        unsafe {
-                            let _ = page.events.web.BrowserProcessId(&mut pid);
-                        }
-                    }
-                    page.label()
-                } else {
-                    "新标签".to_owned()
-                }
-            })
+            .map(|tab| (tab.id, tab.label.clone()))
             .collect();
         let url = self
             .active()
@@ -505,7 +573,8 @@ impl<'a> Deck<'a> {
         });
         let failed = self.active().is_some_and(|page| page.events.failed.get());
         toolbar::strip(self.hwnd, labels, self.active, saved, failed);
-        report(count, url, pid);
+        // A zero count tells the manager to terminate the renderer.
+        report(self.pages.len() as u32, url, pid);
     }
     pub fn run(
         &mut self,
@@ -593,6 +662,54 @@ fn pick(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Windows WebView2"]
+    fn drafts_keep_input_and_reopen_after_last_controller_closes() -> Result<()> {
+        let trap = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let port = trap.local_addr()?.port();
+        let fixture = super::super::probe::Fixture::start(port, "draft")?;
+        let mut library = Library::default();
+        with_environment(fixture.port, "Draft fixture", &[], None, |hwnd, env| {
+            let mut deck = Deck::new(hwnd, env, &[], &mut library);
+            deck.add(input::launch_page("about:blank")?)?;
+            let first = deck.pages[0].id;
+            let edit = unsafe { GetDlgItem(hwnd, toolbar::ADDRESS as i32) };
+            let address = format!("localhost:{port}/probe?test=1#fragment");
+            unsafe {
+                SetWindowTextW(edit, wide(&address).as_ptr());
+            }
+            deck.perform(Action::Draft)?;
+            let other = deck.pages[1].id;
+            assert!(toolbar::address_text(hwnd).is_empty());
+            deck.perform(Action::Move(other, first))?;
+            assert_eq!(deck.active, 0);
+            deck.perform(Action::Select(first))?;
+            assert_eq!(toolbar::address_text(hwnd), address);
+            deck.redraw(&mut |count, _, pid| assert_eq!((count, pid), (2, 0)));
+
+            let enter = MSG {
+                hwnd: edit,
+                message: WM_KEYDOWN,
+                wParam: 13,
+                ..Default::default()
+            };
+            assert!(toolbar::key_message(&enter));
+            deck.perform(PENDING.with_borrow_mut(VecDeque::pop_front).unwrap())?;
+            deck.wait_for_title("draft:localhost")?;
+            deck.perform(Action::Select(other))?;
+            deck.perform(Action::CloseTab(first))?;
+            assert!(!CLOSING.get());
+            assert!(deck.active().is_none());
+            pump(&[], Some(Duration::from_secs(6)), || BROWSER_EXITED.get())?;
+            deck.add(input::page(&format!(
+                "http://127.0.0.1:{port}/probe?test=1#fragment"
+            ))?)?;
+            deck.wait_for_title("draft:127.0.0.1")?;
+            assert_eq!(deck.pages.len(), 1);
+            Ok(())
+        })
+    }
 
     #[test]
     #[ignore = "requires Windows WebView2"]

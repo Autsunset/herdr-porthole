@@ -3,7 +3,7 @@ import { Input, InputState, h_flex, v_flex } from "gpui-base";
 import { checking, closeOverlay, focused, layout, machines, props, setShared, shared, spaces, theme } from "herdr";
 import SheetTabs from "./sheet.js";
 import { globe } from "./bar.js";
-import { clearData, diagnose, openPage, tunnels } from "./runtime.js";
+import { browserMode, clearData, diagnose, openPage, setBrowserMode, sshMachines, tunnels } from "./runtime.js";
 import { renderTunnels } from "./tunnels.js";
 import { Preview } from "./preview.js";
 
@@ -18,21 +18,58 @@ export default class Porthole extends SheetTabs {
     }
     if (options.asset) return;
     const active = spaces().find(space => space.id === focused()?.space);
-    this.bound = options.role === "browser" ? options.machine : options.machine || active?.machine;
-    const available = this.hosts();
-    this.machine = this.bound || (available.length === 1 ? available[0].name : null);
-    this.address = InputState.new({ placeholder: "http://localhost:3000", value: options.url || "" });
-    this.address.on("submit", (_, cx) => this.open("open", cx));
+    this.machine = options.machine === undefined ? active?.machine || null : options.machine;
+    this.address = InputState.new({ placeholder: "输入网址，或留空打开新标签页", value: options.url || "" });
+    this.address.on("submit", (_, cx) => this.open(browserMode(this.machine), cx));
+    this.filter = InputState.new({ placeholder: "搜索 SSH 主机" });
+    this.filter.on("change", (_, cx) => cx.notify());
+    this.filter.on("submit", (_, cx) => {
+      const first = this.hosts()[0];
+      if (first) this.choose(first, cx);
+    });
     this.routes = [];
-    this.panel = options.role === "browser";
-    if (this.panel && !checking()) this.request("list", null, cx);
+    this.panel = false;
     this.lines = [];
-    if (options.missingRuntime) this.message = "未检测到 WebView2。系统浏览器只能转发远端回环地址，内网站点需要 WebView2。";
-    if (!checking() && options.overlay) this.address.focus();
+    if (options.missingRuntime) this.message = "未检测到 WebView2，请在设置中切换到系统浏览器。";
+    if (!checking()) this.address.focus();
   }
 
   hosts() {
-    return machines().filter(entry => entry.name && entry.layout === "ready");
+    const query = this.filter.value().trim().toLowerCase();
+    const entries = this.ssh || machines().filter(entry => entry.name && entry.layout === "ready");
+    return entries.map(entry => entry.name).filter(name => name.toLowerCase().includes(query));
+  }
+
+  choose(machine, cx) {
+    if (this.busy) return;
+    this.machine = machine;
+    this.toggle(null, cx);
+    this.address.focus();
+  }
+
+  toggle(section, cx) {
+    if (this.busy) return;
+    this.refresh?.cancel();
+    this.refresh = null;
+    this.confirm = null;
+    this.lines = [];
+    this.message = "";
+    this.section = this.section === section ? null : section;
+    this.panel = this.section === "routes";
+    if (this.panel) return this.request("list", null, cx);
+    if (this.section === "machines" && !checking()) {
+      this.filter.set_value("");
+      this.filter.focus();
+      cx.spawn(async cx => {
+        try {
+          this.ssh = await sshMachines();
+        } catch (error) {
+          if (this.section === "machines") this.message = String(error.message || error);
+        }
+        cx.notify();
+      });
+    }
+    cx.notify();
   }
 
   async close() {
@@ -77,30 +114,25 @@ export default class Porthole extends SheetTabs {
   open(mode, cx) {
     if (this.busy || checking()) return;
     const url = this.address.value().trim();
-    if (!url || !this.machine) {
-      this.message = this.machine ? "请输入完整的 HTTP 或 HTTPS 地址。" : "请先切换到远程空间。";
-      cx.notify();
-      return;
-    }
-    if (mode !== "open" && !/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?(?:[/?#]|$)/i.test(url)) {
-      this.message = "系统浏览器和固定转发仅支持 localhost、127.0.0.1 或 [::1]。访问内网请使用「打开远程页面」。";
+    if (mode === "forward" && !url) {
+      this.message = "请先输入需要固定转发的回环地址。";
       cx.notify();
       return;
     }
     this.busy = true;
-    this.message = "正在提交请求…";
+    this.confirm = null;
+    this.message = "";
     const overlay = props()?.overlay;
     cx.notify();
     cx.spawn(async cx => {
       try {
         const snapshot = await openPage(this.machine, url, mode);
         if (overlay && mode !== "forward") return closeOverlay(overlay);
-        this.panel = true;
-        this.display(snapshot, cx);
-        this.message = mode === "forward" ? "已申请固定转发，关闭后可在此停止。" : "已提交请求。";
+        if (this.panel) this.display(snapshot, cx);
+        this.message = mode === "forward" ? "已申请固定转发。" : "";
       } catch (error) {
         this.message = String(error.message || error).includes("WEBVIEW2_UNAVAILABLE")
-          ? "未检测到 WebView2。远端回环地址可选用系统浏览器。" : String(error.message || error);
+          ? "未检测到 WebView2，请在设置中切换到系统浏览器。" : String(error.message || error);
       } finally {
         this.busy = false;
         cx.notify();
@@ -135,7 +167,7 @@ export default class Porthole extends SheetTabs {
     const token = all ? "clear-all" : `clear-${this.machine}`;
     if (this.confirm !== token) {
       this.confirm = token;
-      this.message = `再次点击确认清除${all ? "全部主机" : this.machine}的登录状态、历史记录和收藏夹。`;
+      this.message = `再次点击确认清除${all ? "全部主机" : this.machine || "本机"}的登录状态、历史记录和收藏夹。`;
       cx.notify();
       return;
     }
@@ -144,7 +176,7 @@ export default class Porthole extends SheetTabs {
     const machine = all ? null : this.machine;
     cx.spawn(async cx => {
       try {
-        const count = await clearData(machine);
+        const count = await clearData(machine, all);
         this.message = `已清除 ${count} 份浏览数据。`;
       } catch (error) {
         this.message = String(error.message || error);
@@ -168,58 +200,92 @@ export default class Porthole extends SheetTabs {
         .child(valid ? div().flex_1().min_h(0).overflow_hidden().child(image(asset).size_full())
           : div().child("无效的图片缓存路径。"));
     }
-    const button = (id, label, action, primary = false) => div().id(id).px(10).py(5)
-      .bg(primary ? colors.solid : colors.surface)
-      .text_color(primary ? colors.solid_foreground : colors.foreground)
-      .hover(style => style.bg(colors.selected).text_color(colors.foreground))
+    const icon = (name, size = 15) => svg(`mods/workspace-chrome/${name}.svg`).size(size).flex_none();
+    const button = (id, label, action, selected = false) => h_flex().id(id).px(9).h(28)
+      .items_center().justify_center().gap(6).rounded(7).flex_none().cursor_pointer()
+      .bg(selected ? colors.selected : colors.surface)
+      .text_color(selected ? colors.foreground : colors.muted)
+      .hover(style => style.bg(colors.hover).text_color(colors.foreground))
       .on_click((_, cx) => action(cx)).child(label);
+    const tool = (id, name, label) => button(id, icon(name), cx => this.toggle(id, cx), this.section === id)
+      .px(0).size(28).accessibility_label(label).tooltip(label);
     const tab = props()?.role === "browser";
-    const form = tab ? v_flex().w_full().max_w(960).gap(12).px(22).py(18) : panel;
-    if (tab) panel.items_center().overflow_y_scrollbar();
-    else panel.p(14).gap(9).overflow_y_scrollbar();
-    form.child(h_flex().gap(9).items_center()
-        .child(svg(globe).size(16).text_color(colors.muted))
-        .child(div().font_semibold().child("远程浏览器"))
-        .child(div().text_color(colors.accent).child(this.machine ? `SSH  /  ${this.machine}` : "请选择远程主机")));
-    if (!this.bound) {
+    const form = v_flex().w_full().max_w(760).flex_none().gap(12).p(tab ? 20 : 14);
+    const muted = text => div().text_size(12).text_color(colors.muted).child(text);
+    const mode = browserMode(this.machine);
+    const machine = this.machine;
+    const title = machine ? `SSH / ${machine}` : "选择 SSH 主机";
+    form.child(h_flex().items_center().gap(5)
+      .child(button("local", icon("monitor"), cx => this.choose(null, cx), !machine).child("本机"))
+      .child(button("machines", icon("server"), cx => this.toggle("machines", cx), Boolean(machine))
+        .flex_shrink(1).min_w(0).tooltip(title)
+        .child(div().min_w(0).truncate().child(machine ? title : "SSH"))
+        .child(icon("chevron-down", 12)))
+      .child(div().flex_1())
+      .child(tool("routes", "layers", "SSH 隧道"))
+      .child(tool("settings", "settings", "浏览器设置")));
+    if (this.section === "machines") {
       const hosts = this.hosts();
-      if (!hosts.length) form.child(div().text_color(colors.muted).child("暂时没有已连接的远程机器。请在 Herdr Machines 中连接后再试。"));
-      if (hosts.length > 1 || !hosts.some(host => host.name === this.machine)) {
-        form.child(h_flex().flex_wrap().gap(5).children(hosts.map(host =>
-          button(`machine-${host.name}`, host.name, cx => {
-            if (this.busy) return;
-            this.machine = host.name;
-            this.message = "";
-            this.lines = [];
-            this.address.focus();
-            cx.notify();
-          }, host.name === this.machine))));
+      const list = v_flex().gap(3).p(5).bg(colors.surface).rounded(9).border_1().border_color(colors.border);
+      list.child(div().px(6).py(4).child(Input.new(this.filter).w_full()));
+      if (!hosts.length) list.child(muted(this.filter.value() ? "没有匹配的主机" : "在 Herdr 的机器设置中添加 SSH 主机").p(7));
+      const choices = v_flex().max_h(170).overflow_y_scrollbar();
+      for (const host of hosts) {
+        choices.child(h_flex().id(`host-${host}`).h(31).flex_none().px(9).gap(9).items_center().rounded(7)
+          .cursor_pointer().hover(style => style.bg(colors.hover)).on_click((_, cx) => this.choose(host, cx))
+          .child(icon("server", 14).text_color(colors.muted))
+          .child(div().flex_1().truncate().child(host))
+          .when(host === machine, row => row.child(icon("check", 14).text_color(colors.accent))));
       }
+      form.child(list.child(choices));
     }
-    const keep = shared("porthole.persist") === true;
-    form
-      .child(Input.new(this.address).w_full())
-      .child(h_flex().gap(6)
-        .flex_wrap()
-        .child(button("open", "打开远程页面", cx => this.open("open", cx), true))
-        .child(button("external", "系统浏览器", cx => this.open("external", cx)))
-        .child(button("forward", "固定转发", cx => this.open("forward", cx)))
-        .child(button("routes", "SSH 隧道", cx => this.request("list", null, cx)))
-        .child(button("check", "环境自检", cx => this.check(cx))))
-      .child(h_flex().gap(6).flex_wrap()
-        .child(button("mode", keep ? "浏览模式 · 保留登录" : "浏览模式 · 临时", cx => {
-          setShared("porthole.persist", !keep);
-          this.message = !keep ? "新页面将按主机保存登录、历史和收藏。" : "新页面将使用临时浏览环境。";
-          this.confirm = null;
-          cx.notify();
-        }))
-        .when(Boolean(this.machine), el => el.child(button("clear-host", "清除当前主机数据", cx => this.clear(false, cx))))
-        .child(button("clear-all", "清除全部浏览数据", cx => this.clear(true, cx))))
-      .child(div().text_color(colors.muted).text_size(12)
-        .child("网页在独立窗口中打开 · 系统浏览器仅转发单端口，不隔离登录状态。"));
-    if (this.message) form.child(div().child(this.message));
-    if (this.panel) form.child(renderTunnels(this, colors, button));
-    else for (const line of this.lines) form.child(div().text_color(colors.muted).child(line));
-    return tab ? panel.child(form) : panel;
+    const browser = mode === "open" ? "Porthole" : "系统浏览器";
+    form.child(h_flex().items_center().gap(8)
+      .child(h_flex().flex_1().min_w(0).h(36).px(10).gap(8).items_center()
+        .rounded(9).bg(colors.surface).border_1().border_color(colors.border)
+        .child(svg(globe).size(15).flex_none().text_color(colors.muted))
+        .child(div().flex_1().min_w(0).child(Input.new(this.address).w_full())))
+      .child(h_flex().id("open").h(36).px(16).rounded(9).items_center().flex_none().gap(6)
+        .bg(colors.solid).text_color(colors.solid_foreground).cursor_pointer()
+        .hover(style => style.opacity(0.88)).tooltip(`用${browser}打开 · Enter`)
+        .on_click((_, cx) => this.open(mode, cx))
+        .when(Boolean(this.busy), row => row.child(icon("spinner", 14).spin(900)))
+        .child("打开")));
+    if (this.message) form.child(div().text_size(12).child(this.message));
+    if (this.section === "settings") {
+      const pick = (scope, label) => h_flex().items_center().gap(5).flex_wrap()
+        .child(div().flex_1().min_w(60).child(label))
+        .children([["external", "系统默认"], ["open", "Porthole"]].map(([value, name]) =>
+          button(`${label}-${value}`, name, cx => {
+            setBrowserMode(scope, value);
+            this.confirm = null;
+            this.message = "";
+            cx.notify();
+          }, browserMode(scope) === value)
+            .when(browserMode(scope) === value, row => row.child(icon("check", 13).text_color(colors.accent)))));
+      const keep = shared("porthole.persist") === true;
+      form.child(v_flex().border_t_1().border_color(colors.border).pt(10).gap(7)
+        .child(pick(null, "本机"))
+        .child(pick("ssh", "SSH"))
+        .when(browserMode("ssh") === "external", el => el.child(muted("系统浏览器只转发 SSH 回环地址，其他网址由本机直接打开。")))
+        .child(h_flex().items_center().gap(5).flex_wrap()
+          .child(div().flex_1().min_w(90).child("Porthole 数据"))
+          .children([[false, "临时浏览"], [true, "保留登录"]].map(([value, name]) =>
+            button(`persist-${value}`, name, cx => {
+              setShared("porthole.persist", value);
+              this.confirm = null;
+              cx.notify();
+            }, keep === value)))))
+        .child(h_flex().gap(5).flex_wrap()
+          .child(button("check", "环境自检", cx => this.check(cx)))
+          .child(button("clear-host", machine ? "清除此主机数据" : "清除本机数据", cx => this.clear(false, cx)))
+          .child(button("clear-all", "清除全部数据", cx => this.clear(true, cx))));
+      for (const line of this.lines) form.child(muted(line));
+    }
+    if (this.panel) {
+      if (machine) form.child(button("forward", "固定转发此地址", cx => this.open("forward", cx)));
+      form.child(renderTunnels(this, colors, button));
+    }
+    return panel.items_center().overflow_y_scrollbar().child(form);
   }
 }

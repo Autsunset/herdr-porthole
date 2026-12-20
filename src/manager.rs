@@ -22,6 +22,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(8);
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     Browser,
+    Direct,
     External,
     Forward,
 }
@@ -78,16 +79,26 @@ impl Launch {
         {
             return Err("超出参数限制".into());
         }
-        let page = input::page(&self.address)?;
-        let kind = if self.mode == Mode::Browser {
-            Kind::Browser
+        let (page, kind) = if matches!(self.mode, Mode::Browser | Mode::Direct) {
+            (input::launch_page(&self.address)?, Kind::Browser)
         } else {
-            Kind::local(&page)?
+            let page = input::page(&self.address)?;
+            let kind = Kind::local(&page)?;
+            (page, kind)
         };
+        let direct = self.mode == Mode::Direct;
         let key = Key {
             persistent: self.persistent,
-            identity: self.identity.clone(),
-            target: input::destination(&self.target)?,
+            identity: if direct {
+                String::new()
+            } else {
+                self.identity.clone()
+            },
+            target: if direct {
+                String::new()
+            } else {
+                input::destination(&self.target)?
+            },
             kind,
         };
         Ok((key, page))
@@ -176,6 +187,31 @@ impl Control {
     }
 
     fn serve(&self, options: &Launch, kind: Kind, owner: u32, id: &str) -> Result<()> {
+        if options.mode == Mode::Direct {
+            // The local window owns its STA on this worker, with no SSH process or forwarding lease.
+            browser::set_colors(&options.colors);
+            while let Some(page) = self.pages.receive() {
+                let profile = if options.persistent {
+                    Some(crate::profile::Profile::open(&crate::profile::local_key())?)
+                } else {
+                    None
+                };
+                browser::open(
+                    None,
+                    &[self.stop.handle()],
+                    &page,
+                    &self.pages,
+                    profile.as_ref(),
+                    |_, _, _| {},
+                )?;
+                let mut state = self.state.lock().unwrap();
+                if !self.pages_pending() || self.stop.signaled() {
+                    state.stopping = true;
+                    break;
+                }
+            }
+            return Ok(());
+        }
         let route = Route::connect_until(&options.target, kind, &self.stop)?;
         let handles = [route.process.as_raw_handle(), self.stop.handle()];
         {
@@ -271,6 +307,9 @@ struct Worker {
 }
 
 impl Worker {
+    fn is_tunnel(&self) -> bool {
+        !self.key.target.is_empty()
+    }
     fn start(owner: u32, id: String, key: Key, options: Launch, page: url::Url) -> Result<Self> {
         let manual = options.mode == Mode::Forward;
         let control = Control {
@@ -434,7 +473,7 @@ impl Manager {
             }
             Request::Stop { id } => self.get(&id)?.control.stop(),
             Request::StopAll => {
-                for worker in &self.workers {
+                for worker in self.workers.iter().filter(|worker| worker.is_tunnel()) {
                     worker.control.stop();
                 }
                 self.recent.clear();
@@ -443,6 +482,7 @@ impl Manager {
         let routes: Vec<_> = self
             .workers
             .iter()
+            .filter(|worker| worker.is_tunnel())
             .map(Worker::snapshot)
             .chain(self.recent.iter().map(|(_, snapshot)| snapshot.clone()))
             .collect();
@@ -452,13 +492,13 @@ impl Manager {
     fn get(&self, id: &str) -> Result<&Worker> {
         self.workers
             .iter()
-            .find(|entry| entry.id == id)
+            .find(|entry| entry.is_tunnel() && entry.id == id)
             .ok_or_else(|| "转发已结束，请刷新".into())
     }
 
     fn reap(&mut self, index: usize) {
         let worker = self.workers.swap_remove(index);
-        if worker.control.state.lock().unwrap().failure.is_some() {
+        if worker.is_tunnel() && worker.control.state.lock().unwrap().failure.is_some() {
             let mut snapshot = worker.snapshot();
             snapshot["tabs"] = json!(0);
             snapshot["refs"] = json!(0);

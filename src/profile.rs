@@ -40,6 +40,10 @@ pub fn key(identity: &str, target: &str) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
+pub fn local_key() -> String {
+    format!("{:x}", Sha256::digest(b"Porthole local browser"))
+}
+
 fn root() -> Result<PathBuf> {
     let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("缺少 LOCALAPPDATA")?);
     if !base.is_absolute() {

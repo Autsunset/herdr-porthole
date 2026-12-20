@@ -4,18 +4,22 @@ use std::{cell::Cell, io, ptr::null_mut, rc::Rc};
 #[path = "strip.rs"]
 mod strip;
 use strip::HEIGHT as STRIP;
-pub use strip::{strip, tab_click};
+pub use strip::{caption, pointer, strip, tick};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::Gdi::*,
+    Graphics::{Dwm::*, Gdi::*},
     UI::{
         Controls::{
-            DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETSEL, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED,
+            BPBF_TOPDOWNDIB, BeginBufferedPaint, BufferedPaintInit, BufferedPaintSetAlpha,
+            BufferedPaintUnInit, DRAWITEMSTRUCT, EM_GETMODIFY, EM_SETCUEBANNER, EM_SETLIMITTEXT,
+            EM_SETSEL, EndBufferedPaint, MARGINS, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED,
+            WM_MOUSELEAVE,
         },
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::*,
+        Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
 };
@@ -45,8 +49,26 @@ const BUTTONS: [usize; 8] = [BACK, FORWARD, RELOAD, GO, STAR, BOOKMARKS, HISTORY
 
 thread_local! {
     static FONT: Cell<HFONT> = const { Cell::new(null_mut()) };
+    static ICONS: Cell<HFONT> = const { Cell::new(null_mut()) };
+    static SMALL_ICONS: Cell<HFONT> = const { Cell::new(null_mut()) };
+    static HOT: Cell<HWND> = const { Cell::new(null_mut()) };
     static LOADING: Cell<bool> = const { Cell::new(false) };
+    static FAILED: Cell<bool> = const { Cell::new(false) };
     static PALETTE: Cell<[u32; 5]> = const { Cell::new([0; 5]) };
+}
+
+fn scaled(value: i32, dpi: i32) -> i32 {
+    (value * dpi + 48) / 96
+}
+
+fn mix(base: u32, ink: u32, percent: u32) -> u32 {
+    [0, 8, 16]
+        .into_iter()
+        .map(|shift| {
+            let channel = |color: u32| (color >> shift) & 255u32;
+            ((channel(base) * (100 - percent) + channel(ink) * percent + 50) / 100) << shift
+        })
+        .sum()
 }
 
 fn luminosity(color: u32) -> f32 {
@@ -104,6 +126,15 @@ fn palette(raw: &str) -> [u32; 5] {
             colors[2] = colors[0];
         }
     }
+    // Use a lighter active surface on light themes, including translucent Herdr selections.
+    if luminosity(colors[0]) > 0.5 && luminosity(colors[1]) < 0.18 {
+        colors[2] = 0xffffff;
+    }
+    for index in [3, 4] {
+        if contrast(colors[2], colors[index]) < 3.0 {
+            colors[index] = colors[1];
+        }
+    }
     colors
 }
 
@@ -115,21 +146,129 @@ pub fn set_colors(raw: &str) {
     PALETTE.set(palette(raw));
 }
 
-pub fn create(hwnd: HWND, external: bool) -> Result<()> {
+fn track_leave(hwnd: HWND) {
+    unsafe {
+        TrackMouseEvent(&mut TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            ..Default::default()
+        });
+    }
+}
+
+unsafe extern "system" fn button_proc(
+    hwnd: HWND,
+    msg: u32,
+    key: WPARAM,
+    data: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_MOUSEMOVE && HOT.get() != hwnd {
+            HOT.set(hwnd);
+            track_leave(hwnd);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        } else if msg == WM_MOUSELEAVE {
+            if HOT.get() == hwnd {
+                HOT.set(null_mut());
+            }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        DefSubclassProc(hwnd, msg, key, data)
+    }
+}
+
+pub fn extend_frame(hwnd: HWND, dpi: u32) -> bool {
+    let margins = MARGINS {
+        cyTopHeight: scaled(STRIP, dpi as i32),
+        ..Default::default()
+    };
+    unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) >= 0 }
+}
+
+fn button_tips(hwnd: HWND) {
+    use windows_sys::Win32::UI::Controls::{
+        TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTS_ALWAYSTIP, TTS_NOPREFIX,
+        TTTOOLINFOW,
+    };
+    use windows_sys::core::w;
+    unsafe {
+        let tips = CreateWindowExW(
+            WS_EX_TOPMOST,
+            TOOLTIPS_CLASSW,
+            std::ptr::null(),
+            WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+            0,
+            0,
+            0,
+            0,
+            hwnd,
+            null_mut(),
+            null_mut(),
+            std::ptr::null(),
+        );
+        if tips.is_null() {
+            return;
+        }
+        for (id, label) in [
+            (BACK, w!("后退 (Alt+←)")),
+            (FORWARD, w!("前进 (Alt+→)")),
+            (RELOAD, w!("刷新 / 停止 (Ctrl+R)")),
+            (GO, w!("打开网址 (Enter)")),
+            (STAR, w!("收藏 / 取消收藏 (Ctrl+D)")),
+            (BOOKMARKS, w!("收藏夹")),
+            (HISTORY, w!("历史记录 (Ctrl+H)")),
+            (MORE, w!("更多 (Alt+F)")),
+        ] {
+            let tip = TTTOOLINFOW {
+                cbSize: size_of::<TTTOOLINFOW>() as u32,
+                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                hwnd,
+                uId: control(hwnd, id) as usize,
+                lpszText: label.cast_mut(),
+                ..Default::default()
+            };
+            SendMessageW(tips, TTM_ADDTOOLW, 0, (&raw const tip) as isize);
+        }
+    }
+}
+
+pub fn create(hwnd: HWND, external: bool, title: &str) -> Result<()> {
     if PALETTE.get() == [0; 5] {
         set_colors("");
     }
     LOADING.set(false);
+    FAILED.set(false);
+    strip::init(title);
+    unsafe {
+        BufferedPaintInit();
+        let dark = i32::from(luminosity(PALETTE.get()[0]) < 0.18);
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&raw const dark).cast(),
+            size_of::<i32>() as u32,
+        );
+        let color = PALETTE.get()[0];
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR as u32,
+            (&raw const color).cast(),
+            size_of::<u32>() as u32,
+        );
+    }
     for (id, label) in [
-        (BACK, "←"),
-        (FORWARD, "→"),
+        (BACK, "后退"),
+        (FORWARD, "前进"),
         (RELOAD, "刷新"),
         (ADDRESS, ""),
         (GO, "前往"),
-        (STAR, "☆"),
-        (BOOKMARKS, "收藏"),
+        (STAR, "收藏此页"),
+        (BOOKMARKS, "收藏夹"),
         (HISTORY, "历史"),
-        (MORE, "…"),
+        (MORE, "更多"),
     ] {
         if external && id != ADDRESS {
             continue;
@@ -166,8 +305,16 @@ pub fn create(hwnd: HWND, external: bool) -> Result<()> {
             }
             if id == ADDRESS {
                 SendMessageW(item, EM_SETLIMITTEXT, 8192, 0);
+                if !external {
+                    SendMessageW(item, EM_SETCUEBANNER, 1, wide("输入网址").as_ptr() as isize);
+                }
+            } else {
+                SetWindowSubclass(item, Some(button_proc), 1, 0);
             }
         }
+    }
+    if !external {
+        button_tips(hwnd);
     }
     font(hwnd, unsafe { GetDpiForWindow(hwnd) } as i32);
     layout(hwnd);
@@ -176,52 +323,67 @@ pub fn create(hwnd: HWND, external: bool) -> Result<()> {
 
 pub fn font(hwnd: HWND, dpi: i32) {
     unsafe {
-        let next = CreateFontW(
-            -((14 * dpi + 48) / 96),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            0,
-            0,
-            CLEARTYPE_QUALITY as u32,
-            0,
-            wide("Microsoft YaHei UI").as_ptr(),
-        );
+        let make = |size, face: &str| {
+            CreateFontW(
+                -scaled(size, dpi),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                0,
+                0,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                wide(face).as_ptr(),
+            )
+        };
+        let next = make(13, "Microsoft YaHei UI");
         if next.is_null() {
             return;
         }
         for id in BUTTONS.into_iter().chain([ADDRESS]) {
             SendMessageW(control(hwnd, id), WM_SETFONT, next as usize, 1);
         }
-        let old = FONT.replace(next);
-        if !old.is_null() {
-            DeleteObject(old);
+        for old in [
+            FONT.replace(next),
+            ICONS.replace(make(15, "Segoe MDL2 Assets")),
+            SMALL_ICONS.replace(make(10, "Segoe MDL2 Assets")),
+        ] {
+            if !old.is_null() {
+                DeleteObject(old);
+            }
         }
     }
 }
 
 pub fn reset() {
     strip::reset();
-    let old = FONT.replace(null_mut());
-    if !old.is_null() {
-        unsafe {
-            DeleteObject(old);
+    HOT.set(null_mut());
+    unsafe {
+        BufferedPaintUnInit();
+        for old in [FONT.take(), ICONS.take(), SMALL_ICONS.take()] {
+            if !old.is_null() {
+                DeleteObject(old);
+            }
         }
     }
 }
 
-pub fn layout(hwnd: HWND) -> i32 {
+pub fn height(hwnd: HWND) -> i32 {
+    scaled(STRIP + 42, unsafe { GetDpiForWindow(hwnd) } as i32)
+}
+
+pub fn layout(hwnd: HWND) {
     unsafe {
         let mut rect = RECT::default();
         GetClientRect(hwnd, &mut rect);
         let dpi = GetDpiForWindow(hwnd) as i32;
         let px = |value: i32| (value * dpi + 48) / 96;
-        let height = px(STRIP + 40);
+        let height = height(hwnd);
         if control(hwnd, BACK).is_null() {
             MoveWindow(
                 control(hwnd, ADDRESS),
@@ -231,26 +393,26 @@ pub fn layout(hwnd: HWND) -> i32 {
                 px(24),
                 1,
             );
-            return height;
+            return;
         }
         for (id, left, width) in [
-            (BACK, px(4), px(32)),
-            (FORWARD, px(36), px(32)),
-            (RELOAD, px(68), px(50)),
-            (GO, rect.right - px(218), px(48)),
-            (STAR, rect.right - px(170), px(32)),
-            (BOOKMARKS, rect.right - px(138), px(50)),
-            (HISTORY, rect.right - px(88), px(50)),
-            (MORE, rect.right - px(38), px(34)),
+            (BACK, px(6), px(32)),
+            (FORWARD, px(38), px(32)),
+            (RELOAD, px(70), px(32)),
+            (GO, rect.right - px(166), px(32)),
+            (STAR, rect.right - px(134), px(32)),
+            (BOOKMARKS, rect.right - px(102), px(32)),
+            (HISTORY, rect.right - px(70), px(32)),
+            (MORE, rect.right - px(38), px(32)),
         ] {
-            MoveWindow(control(hwnd, id), left, px(STRIP + 4), width, px(32), 1);
+            MoveWindow(control(hwnd, id), left, px(STRIP + 5), width, px(32), 1);
         }
         MoveWindow(
             control(hwnd, ADDRESS),
-            px(130),
-            px(STRIP + 10),
-            (rect.right - px(360)).max(1),
-            px(22),
+            px(120),
+            px(STRIP + 11),
+            (rect.right - px(304)).max(1),
+            px(20),
             1,
         );
         let strip = RECT {
@@ -258,91 +420,202 @@ pub fn layout(hwnd: HWND) -> i32 {
             ..rect
         };
         InvalidateRect(hwnd, &strip, 1);
-        height
+    }
+}
+
+fn symbol(dc: HDC, glyph: char, x: i32, y: i32, color: u32, small: bool) {
+    unsafe {
+        let font = if small {
+            SMALL_ICONS.get()
+        } else {
+            ICONS.get()
+        };
+        let previous = SelectObject(dc, font);
+        let mut rect = RECT {
+            left: x - 32,
+            right: x + 32,
+            top: y - 32,
+            bottom: y + 32,
+        };
+        SetTextColor(dc, color);
+        DrawTextW(
+            dc,
+            [glyph as u16].as_ptr(),
+            1,
+            &mut rect,
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+        );
+        SelectObject(dc, previous);
+    }
+}
+
+fn circle(dc: HDC, x: i32, y: i32, radius: i32, color: u32) {
+    unsafe {
+        SetDCBrushColor(dc, color);
+        Ellipse(dc, x - radius, y - radius, x + radius, y + radius);
+    }
+}
+
+fn chrome_changed(hwnd: HWND) {
+    let mut rect = RECT::default();
+    unsafe {
+        GetClientRect(hwnd, &mut rect);
+        rect.bottom = height(hwnd);
+        InvalidateRect(hwnd, &rect, 1);
     }
 }
 
 pub fn paint(hwnd: HWND, message: u32, key: WPARAM, data: LPARAM) -> LRESULT {
     let [background, foreground, field, accent, muted] = PALETTE.get();
+    let edit = control(hwnd, ADDRESS);
+    let focused = unsafe { GetFocus() == edit };
+    let fill = if focused {
+        field
+    } else {
+        mix(field, foreground, 6)
+    };
     unsafe {
         let brush = GetStockObject(DC_BRUSH);
         if matches!(message, WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC) {
             let dc = key as HDC;
             SetTextColor(dc, foreground);
-            SetBkColor(dc, field);
-            SetDCBrushColor(dc, field);
+            SetBkColor(dc, fill);
+            SetDCBrushColor(dc, fill);
             return brush as isize;
         }
         if message == WM_ERASEBKGND {
             let dc = key as HDC;
             let mut rect = RECT::default();
             GetClientRect(hwnd, &mut rect);
-            let px = |n: i32| (n * GetDpiForWindow(hwnd) as i32 + 48) / 96;
+            let dpi = GetDpiForWindow(hwnd) as i32;
+            let px = |n| scaled(n, dpi);
             if control(hwnd, BACK).is_null() {
                 SetDCBrushColor(dc, field);
                 FillRect(dc, &rect, brush);
                 return 1;
             }
-            if CONTROLLER.with_borrow(Option::is_none) {
+            let mut hint = rect;
+            hint.top = height(hwnd);
+            if CONTROLLER.with_borrow(Option::is_none) && RectVisible(dc, &hint) != 0 {
                 SetDCBrushColor(dc, field);
-                FillRect(dc, &rect, brush);
-                let mut hint = rect;
-                hint.top = px(STRIP + 40);
+                FillRect(dc, &hint, brush);
                 SetTextColor(dc, muted);
                 SetBkMode(dc, TRANSPARENT as i32);
+                let old = SelectObject(dc, FONT.get());
                 DrawTextW(
                     dc,
-                    wide("输入远程地址后按 Enter").as_ptr(),
+                    wide("在地址栏输入网址，按 Enter 打开").as_ptr(),
                     -1,
                     &mut hint,
                     DT_SINGLELINE | DT_CENTER | DT_VCENTER,
                 );
+                SelectObject(dc, old);
             }
-            rect.bottom = px(STRIP + 40);
-            SetDCBrushColor(dc, background);
-            FillRect(dc, &rect, brush);
-            strip::draw(hwnd, dc, rect.right);
-            let input = RECT {
-                left: px(122),
-                top: px(STRIP + 5),
-                right: rect.right - px(222),
-                bottom: px(STRIP + 35),
-            };
+            rect.bottom = px(STRIP);
+            if RectVisible(dc, &rect) != 0 {
+                let mut buffer = null_mut();
+                let handle =
+                    BeginBufferedPaint(dc, &rect, BPBF_TOPDOWNDIB, std::ptr::null(), &mut buffer);
+                let target = if handle == 0 { dc } else { buffer };
+                SetDCBrushColor(target, background);
+                FillRect(target, &rect, brush);
+                strip::draw(hwnd, target, rect.right);
+                if handle != 0 {
+                    BufferedPaintSetAlpha(handle, &rect, 255);
+                    // DWM composites the native caption buttons only over transparent pixels.
+                    if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0 {
+                        let buttons = RECT {
+                            left: (rect.right - px(140)).max(0),
+                            ..rect
+                        };
+                        FillRect(target, &buttons, GetStockObject(BLACK_BRUSH));
+                        BufferedPaintSetAlpha(handle, &buttons, 0);
+                    }
+                    EndBufferedPaint(handle, 1);
+                }
+            }
+            rect.top = rect.bottom;
+            rect.bottom = height(hwnd);
+            if RectVisible(dc, &rect) == 0 {
+                return 1;
+            }
+            let saved = SaveDC(dc);
+            SelectObject(dc, GetStockObject(NULL_PEN));
+            SelectObject(dc, brush);
             SetDCBrushColor(dc, field);
-            FillRect(dc, &input, brush);
-            if LOADING.get() {
-                rect.top = rect.bottom - px(2);
+            FillRect(dc, &rect, brush);
+            let pill = |inset: i32| {
+                RoundRect(
+                    dc,
+                    px(106) + inset,
+                    px(STRIP + 5) + inset,
+                    rect.right - px(170) - inset,
+                    px(STRIP + 37) - inset,
+                    px(32),
+                    px(32),
+                );
+            };
+            if focused {
                 SetDCBrushColor(dc, accent);
-                FillRect(dc, &rect, brush);
+                pill(0);
             }
+            SetDCBrushColor(dc, fill);
+            pill(if focused { px(2) } else { 0 });
+            rect.top = rect.bottom - if LOADING.get() { px(2) } else { 1 };
+            SetDCBrushColor(
+                dc,
+                if LOADING.get() {
+                    accent
+                } else {
+                    mix(field, foreground, 14)
+                },
+            );
+            FillRect(dc, &rect, brush);
+            RestoreDC(dc, saved);
             return 1;
         }
         let item = &*(data as *const DRAWITEMSTRUCT);
         let dc = item.hDC;
         let saved = SaveDC(dc);
-        let active = item.itemState & (ODS_SELECTED | ODS_FOCUS) != 0;
-        SetDCBrushColor(dc, if active { field } else { background });
+        let pressed = item.itemState & ODS_SELECTED != 0;
+        let disabled = item.itemState & ODS_DISABLED != 0;
+        let x = item.rcItem.right / 2;
+        let y = item.rcItem.bottom / 2;
+        SetDCBrushColor(dc, field);
         FillRect(dc, &item.rcItem, brush);
+        SelectObject(dc, GetStockObject(NULL_PEN));
+        SelectObject(dc, brush);
+        if !disabled && (pressed || HOT.get() == item.hwndItem || item.itemState & ODS_FOCUS != 0) {
+            circle(
+                dc,
+                x,
+                y,
+                x - 1,
+                mix(field, foreground, if pressed { 17 } else { 9 }),
+            );
+        }
         SetBkMode(dc, TRANSPARENT as i32);
-        SelectObject(dc, FONT.get());
-        let ink = if item.itemState & ODS_DISABLED != 0 {
-            muted
-        } else if item.CtlID as usize == GO || item.CtlID as usize == STAR && strip::saved() {
+        let id = item.CtlID as usize;
+        let ink = if disabled {
+            mix(field, foreground, 36)
+        } else if id == GO || id == STAR && strip::saved() {
             accent
         } else {
             foreground
         };
-        SetTextColor(dc, ink);
-        let mut label = [0u16; 32];
-        let len = GetWindowTextW(item.hwndItem, label.as_mut_ptr(), label.len() as i32);
-        let mut rect = item.rcItem;
-        DrawTextW(
-            dc,
-            label.as_ptr(),
-            len,
-            &mut rect,
-            DT_SINGLELINE | DT_CENTER | DT_VCENTER,
-        );
+        let icon = match id {
+            BACK => '\u{e72b}',
+            FORWARD => '\u{e72a}',
+            RELOAD if LOADING.get() => '\u{e711}',
+            RELOAD => '\u{e72c}',
+            GO => '\u{e72a}',
+            STAR if strip::saved() => '\u{e735}',
+            STAR => '\u{e734}',
+            BOOKMARKS => '\u{e728}',
+            HISTORY => '\u{e81c}',
+            _ => '\u{e712}',
+        };
+        symbol(dc, icon, x, y, ink, false);
         RestoreDC(dc, saved);
         1
     }
@@ -352,9 +625,10 @@ pub fn loading(hwnd: HWND, value: bool) {
     if LOADING.replace(value) != value {
         unsafe {
             let reload = control(hwnd, RELOAD);
+            FAILED.set(false);
             SetWindowTextW(reload, wide(if value { "停止" } else { "刷新" }).as_ptr());
             InvalidateRect(reload, std::ptr::null(), 1);
-            InvalidateRect(hwnd, std::ptr::null(), 1);
+            chrome_changed(hwnd);
         }
     }
 }
@@ -420,6 +694,11 @@ pub fn key_message(message: &MSG) -> bool {
             return false;
         }
         let action = match message.wParam as u16 {
+            VK_A if message.hwnd == control(hwnd, ADDRESS)
+                && GetKeyState(VK_CONTROL as i32) < 0 =>
+            {
+                Some(SELECT)
+            }
             VK_RETURN if message.hwnd == control(hwnd, ADDRESS) => Some(GO),
             VK_ESCAPE if message.hwnd == control(hwnd, ADDRESS) => Some(RESTORE),
             _ => shortcut(message.wParam as u32),
@@ -432,9 +711,30 @@ pub fn key_message(message: &MSG) -> bool {
     false
 }
 
-pub fn command(hwnd: HWND, id: usize) {
+pub fn address_text(hwnd: HWND) -> String {
+    let mut text = [0u16; 8193];
+    let len =
+        unsafe { GetWindowTextW(control(hwnd, ADDRESS), text.as_mut_ptr(), text.len() as i32) };
+    String::from_utf16_lossy(&text[..len as usize])
+}
+
+pub fn command(hwnd: HWND, key: usize) {
+    let id = key & 0xffff;
     let action = match id {
-        ADDRESS => return,
+        ADDRESS => {
+            let notification = (key >> 16) as u32;
+            if matches!(notification, EN_SETFOCUS | EN_KILLFOCUS) {
+                chrome_changed(hwnd);
+                let edit = control(hwnd, ADDRESS);
+                unsafe {
+                    InvalidateRect(edit, std::ptr::null(), 1);
+                    if notification == EN_SETFOCUS {
+                        PostMessageW(edit, EM_SETSEL, 0, -1);
+                    }
+                }
+            }
+            return;
+        }
         NEW => Some(Action::Draft),
         CLOSE => Some(Action::Close),
         NEXT | PREVIOUS => Some(Action::Cycle(id == PREVIOUS)),
@@ -458,10 +758,7 @@ pub fn command(hwnd: HWND, id: usize) {
     }
     let mut address = None;
     if id == GO {
-        let mut text = [0u16; 8193];
-        let len = unsafe { GetWindowTextW(edit, text.as_mut_ptr(), text.len() as i32) };
-        let raw = String::from_utf16_lossy(&text[..len as usize]);
-        match input::page(raw.trim()) {
+        match input::address(&address_text(hwnd)) {
             Ok(page) => address = Some(page),
             Err(_) => {
                 command(hwnd, SELECT);
@@ -474,7 +771,7 @@ pub fn command(hwnd: HWND, id: usize) {
             tabs::emit(Action::New(page));
         }
         if id == RESTORE {
-            tabs::emit(Action::Close);
+            draft(hwnd, "");
         }
         return;
     };
@@ -489,7 +786,11 @@ pub fn command(hwnd: HWND, id: usize) {
             RELOAD | REFRESH => web.Reload(),
             DEVTOOLS => web.OpenDevToolsWindow(),
             RESTORE => sync_address(hwnd, &web),
-            GO => web.Navigate(PCWSTR(wide(address.unwrap().as_str()).as_ptr())),
+            GO => {
+                let url = wide(address.unwrap().as_str());
+                SetWindowTextW(edit, url.as_ptr());
+                web.Navigate(PCWSTR(url.as_ptr()))
+            }
             LARGER | SMALLER | ACTUAL => {
                 let mut zoom = 1.;
                 let _ = controller.ZoomFactor(&mut zoom);
@@ -579,13 +880,16 @@ fn arrows(hwnd: HWND, web: &ICoreWebView2) -> windows::core::Result<()> {
     Ok(())
 }
 
-pub fn draft(hwnd: HWND) {
+pub fn draft(hwnd: HWND, text: &str) {
     loading(hwnd, false);
     unsafe {
         EnableWindow(control(hwnd, BACK), 0);
         EnableWindow(control(hwnd, FORWARD), 0);
         EnableWindow(control(hwnd, MORE), 0);
-        SetWindowTextW(control(hwnd, ADDRESS), wide("").as_ptr());
+        EnableWindow(control(hwnd, RELOAD), 0);
+        EnableWindow(control(hwnd, STAR), 0);
+        SetWindowTextW(control(hwnd, ADDRESS), wide(text).as_ptr());
+        InvalidateRect(hwnd, std::ptr::null(), 1);
     }
     command(hwnd, SELECT);
 }
@@ -593,6 +897,8 @@ pub fn draft(hwnd: HWND) {
 pub fn sync(hwnd: HWND, events: &Events) -> Result<()> {
     unsafe {
         EnableWindow(control(hwnd, MORE), 1);
+        EnableWindow(control(hwnd, RELOAD), 1);
+        EnableWindow(control(hwnd, STAR), 1);
     }
     sync_address(hwnd, &events.web)?;
     arrows(hwnd, &events.web)?;
@@ -652,7 +958,7 @@ impl Events {
             web.add_WindowCloseRequested(
                 &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
                     if popup {
-                        tabs::emit(Action::ClosePopup(page_id));
+                        tabs::emit(Action::CloseTab(page_id));
                     }
                     Ok(())
                 })),
@@ -686,8 +992,8 @@ impl Events {
                 &mut events.failure,
             )?;
             web.add_DocumentTitleChanged(
-                &DocumentTitleChangedEventHandler::create(Box::new(|_, _| {
-                    tabs::emit(Action::Update);
+                &DocumentTitleChangedEventHandler::create(Box::new(move |_, _| {
+                    tabs::emit(Action::Changed(page_id));
                     Ok(())
                 })),
                 &mut events.title,
@@ -696,10 +1002,11 @@ impl Events {
                 &SourceChangedEventHandler::create(Box::new(move |web, _| {
                     if let Some(web) = web
                         && selected(&web)
+                        && SendMessageW(control(hwnd, ADDRESS), EM_GETMODIFY, 0, 0) == 0
                     {
                         sync_address(hwnd, &web)?;
                     }
-                    tabs::emit(Action::Update);
+                    tabs::emit(Action::Changed(page_id));
                     Ok(())
                 })),
                 &mut events.source,

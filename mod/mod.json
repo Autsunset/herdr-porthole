@@ -2,12 +2,12 @@
   "place": "none",
   "overlay": { "width": 530, "height": 320 },
   "palette": [
-    { "title": "Porthole · 舷窗 / 远程浏览器与自检", "command": "mod.open", "args": { "name": "porthole" }, "words": "SSH browser localhost doctor 端口转发 图片预览" }
+    { "title": "Porthole · 浏览器", "command": "mod.open", "args": { "name": "porthole" }, "words": "SSH browser localhost doctor 本机 远程浏览器 设置 端口转发 图片预览" }
   ],
   "link_handlers": [
     {
       "kind": "url",
-      "pattern": "(?i)^https?://(?:localhost|127\\.0\\.0\\.1|\\[::1\\]|\\[f[cd][0-9a-f]{2}:[0-9a-f:]+\\]|(?:10\\.[0-9]{1,3}|172\\.(?:1[6-9]|2[0-9]|3[01])|192\\.168)(?:\\.[0-9]{1,3}){2}|(?:[a-z0-9_-]+\\.)+(?:test|internal))(?::[0-9]+)?(?:[/?#]|$)"
+      "pattern": "(?i)^https?://"
     },
     { "kind": "file", "pattern": "(?i)\\.(?:png|jpe?g|gif|webp|svg|pdf|md|markdown|txt|json|ya?ml|log)(?::[0-9]+(?::[0-9]+|-[0-9]+)?|#L[0-9]+(?:-L?[0-9]+)?)?$" }
   ]

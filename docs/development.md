@@ -28,14 +28,14 @@ $target = 'dev-alias'
 
 1. 默认、深色、窄窗口布局确认 Browser 和 Files 同行，单击 Browser，检查新标签标题、主机及再次单击的复用行为。确认本地空间不把远程 URL 当作 Windows 服务。打开空白标签、隧道列表和自检时不创建网页。
 2. 用受控开发服务验证 Ctrl+单击、跨端口、登录、失败重试、快捷键焦点、关闭与重开；切换另一台主机同端口，检查站点状态隔离。切换 100%/150%/200% DPI 显示器，检查标题图标、任务栏、地址对比度和标签溢出菜单。
-3. Ctrl+单击测试图片、长文本、PDF，检查缩放、换页、取消和复制。修改远端文件后刷新。确认本地链接和不支持格式不被接管。
+3. 分别在本机和 SSH 终端 Ctrl+单击网页链接，检查各自的浏览器偏好和目标机器。Ctrl+单击远程测试图片、长文本、PDF，检查缩放、换页、取消和复制。修改远端文件后刷新。确认本地文件链接交由 Herdr 处理。
 4. 关闭所有页，等待配置的 SSH 回收时间。检查 `scripts/doctor.ps1` 及转发列表。只操作测试专用转发，不关闭其他连接。
 
 ## 打包和撤回
 
 ```powershell
 .\scripts\package.ps1
-.\tests\package.ps1 -Archive .\dist\herdr-porthole-0.5.0-alpha.3-windows-x64.zip -CheckMod
+.\tests\package.ps1 -Archive .\dist\herdr-porthole-0.5.0-alpha.4-windows-x64.zip -CheckMod
 ```
 
 打包脚本运行 Release 检查，输出 `dist` ZIP 和摘要。GNU 包包含校验过的 `WebView2Loader.dll`，不包含 Runtime。包内有 `SHA256SUMS.txt`、依赖清单、授权文件和用户脚本；不分发个人 `sheet-tabs` 副本、Python 测试夹具、开发工具或用户配置。安装前在新目录解压并核对摘要。`-SkipBuild` 仅供刚验证过本次 Release 构建的开发者使用。

@@ -22,8 +22,9 @@ use windows::{
 };
 use windows_sys::Win32::{
     Foundation::*,
+    Graphics::{Dwm::*, Gdi::ScreenToClient},
     System::LibraryLoader::GetModuleHandleW,
-    UI::{HiDpi::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
+    UI::{Controls::WM_MOUSELEAVE, HiDpi::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
 };
 
 #[path = "actions.rs"]
@@ -37,6 +38,8 @@ pub use toolbar::set_colors;
 thread_local! {
     static CONTROLLER: RefCell<Option<ICoreWebView2Controller>> = const { RefCell::new(None) };
     static CLOSING: Cell<bool> = const { Cell::new(false) };
+    static BROWSER_EXITED: Cell<bool> = const { Cell::new(false) };
+    static MINIMIZED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn version() -> Result<String> {
@@ -45,20 +48,69 @@ pub fn version() -> Result<String> {
     Ok(take_pwstr(version))
 }
 
-fn resize(hwnd: HWND) {
-    let top = toolbar::layout(hwnd);
-    let controller = CONTROLLER.with_borrow(Clone::clone);
-    if let Some(controller) = controller {
-        let mut rect = RECT::default();
-        unsafe {
-            if GetClientRect(hwnd, &mut rect) != 0 {
-                let _ = controller.SetBounds(Bounds {
-                    left: 0,
-                    top: top.min(rect.bottom),
-                    right: rect.right,
-                    bottom: rect.bottom,
-                });
+fn resize_page(hwnd: HWND, controller: &ICoreWebView2Controller) {
+    let mut rect = RECT::default();
+    unsafe {
+        if GetClientRect(hwnd, &mut rect) != 0 {
+            let _ = controller.SetBounds(Bounds {
+                left: 0,
+                top: toolbar::height(hwnd).min(rect.bottom),
+                right: rect.right,
+                bottom: rect.bottom,
+            });
+        }
+    }
+}
+
+fn memory_target(web: &ICoreWebView2, level: COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL) {
+    unsafe {
+        if let Ok(control) = web.cast::<ICoreWebView2_19>() {
+            let _ = control.SetMemoryUsageTargetLevel(level);
+        }
+    }
+}
+
+// Keep the native resize borders and DWM caption buttons. Only reclaim the title row.
+unsafe fn frame_message(hwnd: HWND, message: u32, key: WPARAM, data: LPARAM) -> Option<LRESULT> {
+    unsafe {
+        let mut result = 0;
+        if DwmDefWindowProc(hwnd, message, key, data, &mut result) != 0 {
+            return Some(result);
+        }
+        match message {
+            WM_NCCALCSIZE if key != 0 => {
+                let params = data as *mut NCCALCSIZE_PARAMS;
+                let top = (*params).rgrc[0].top;
+                DefWindowProcW(hwnd, message, key, data);
+                let dpi = GetDpiForWindow(hwnd);
+                let inset = if IsZoomed(hwnd) != 0 {
+                    GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi)
+                        + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+                } else {
+                    0
+                };
+                (*params).rgrc[0].top = top + inset;
+                Some(0)
             }
+            WM_NCHITTEST => {
+                let default = DefWindowProcW(hwnd, message, key, data);
+                if default != HTCLIENT as isize {
+                    return Some(default);
+                }
+                let mut point = POINT {
+                    x: data as i16 as i32,
+                    y: (data >> 16) as i16 as i32,
+                };
+                ScreenToClient(hwnd, &mut point);
+                if IsZoomed(hwnd) == 0 && point.y < 5 * GetDpiForWindow(hwnd) as i32 / 96 {
+                    return Some(HTTOP as isize);
+                }
+                if toolbar::caption(hwnd, point.x, point.y) {
+                    return Some(HTCAPTION as isize);
+                }
+                Some(default)
+            }
+            _ => None,
         }
     }
 }
@@ -70,21 +122,57 @@ unsafe extern "system" fn window_proc(
     data: LPARAM,
 ) -> LRESULT {
     unsafe {
+        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0
+            && let Some(result) = frame_message(hwnd, message, key, data)
+        {
+            return result;
+        }
         match message {
             WM_CLOSE => CLOSING.set(true),
             WM_GETMINMAXINFO => {
                 let limits = &mut *(data as *mut MINMAXINFO);
                 limits.ptMinTrackSize.x = 480 * GetDpiForWindow(hwnd) as i32 / 96;
             }
-            WM_COMMAND => toolbar::command(hwnd, key & 0xffff),
-            WM_LBUTTONUP => toolbar::tab_click(hwnd, data),
+            WM_COMMAND => toolbar::command(hwnd, key),
+            WM_SETFOCUS if CONTROLLER.with_borrow(Option::is_none) => {
+                let address = GetDlgItem(hwnd, toolbar::ADDRESS as i32);
+                if !address.is_null() {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(address);
+                }
+            }
+            WM_ACTIVATE if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0 => {
+                toolbar::extend_frame(hwnd, GetDpiForWindow(hwnd));
+                return DefWindowProcW(hwnd, message, key, data);
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEMOVE
+            | WM_MOUSELEAVE | WM_CAPTURECHANGED | WM_CANCELMODE => {
+                toolbar::pointer(hwnd, message, data)
+            }
+            WM_TIMER => toolbar::tick(hwnd, key),
             WM_ERASEBKGND | WM_DRAWITEM | WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
                 return toolbar::paint(hwnd, message, key, data);
             }
             WM_SIZE => {
-                resize(hwnd);
+                let minimized = key == SIZE_MINIMIZED as usize;
+                let changed = MINIMIZED.replace(minimized) != minimized;
+                if !minimized {
+                    toolbar::layout(hwnd);
+                }
                 if let Some(controller) = CONTROLLER.with_borrow(Clone::clone) {
-                    let _ = controller.SetIsVisible(key != SIZE_MINIMIZED as usize);
+                    if !minimized {
+                        resize_page(hwnd, &controller);
+                    }
+                    if changed {
+                        let _ = controller.SetIsVisible(!minimized);
+                        if let Ok(web) = controller.CoreWebView2() {
+                            let target = if minimized {
+                                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                            } else {
+                                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                            };
+                            memory_target(&web, target);
+                        }
+                    }
                 }
             }
             WM_MOVE => {
@@ -94,6 +182,9 @@ unsafe extern "system" fn window_proc(
             }
             WM_DPICHANGED => {
                 let dpi = (key & 0xffff) as u32;
+                if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0 {
+                    toolbar::extend_frame(hwnd, dpi);
+                }
                 toolbar::font(hwnd, dpi as i32);
                 Window::icons(hwnd, dpi);
                 let rect = &*(data as *const RECT);
@@ -138,6 +229,7 @@ impl Window {
 
     fn create(title: &str, external: bool) -> Result<Self> {
         CLOSING.set(false);
+        MINIMIZED.set(false);
         unsafe {
             let class = wide("Porthole.Browser");
             let module = GetModuleHandleW(null());
@@ -171,7 +263,19 @@ impl Window {
             }
             let window = Self(hwnd);
             Self::icons(hwnd, GetDpiForWindow(hwnd));
-            toolbar::create(hwnd, external)?;
+            if !external && toolbar::extend_frame(hwnd, GetDpiForWindow(hwnd)) {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+            toolbar::create(hwnd, external, title)?;
             Ok(window)
         }
     }
@@ -264,14 +368,20 @@ fn dispatch(
     }
 }
 
-fn environment(path: &Path, port: u16, handles: &[HANDLE]) -> Result<ICoreWebView2Environment> {
+fn environment(
+    path: &Path,
+    port: Option<u16>,
+    handles: &[HANDLE],
+) -> Result<ICoreWebView2Environment> {
     let options = CoreWebView2EnvironmentOptions::default();
-    unsafe {
-        options.set_additional_browser_arguments(format!(
-            "--proxy-server=socks5://127.0.0.1:{port} --proxy-bypass-list=<-loopback> \
+    if let Some(port) = port {
+        unsafe {
+            options.set_additional_browser_arguments(format!(
+                "--proxy-server=socks5://127.0.0.1:{port} --proxy-bypass-list=<-loopback> \
              --disable-quic --force-webrtc-ip-handling-policy=disable_non_proxied_udp \
              --host-resolver-rules=\"MAP * ~NOTFOUND, EXCLUDE 127.0.0.1\""
-        ));
+            ));
+        }
     }
     let options: ICoreWebView2EnvironmentOptions = options.into();
     let result = Rc::new(RefCell::new(None));
@@ -341,7 +451,8 @@ fn attach(
         .ok_or("控制器初始化已取消")??
         .ok_or("控制器不可用")?;
     CONTROLLER.set(Some(controller.0.clone()));
-    resize(hwnd);
+    BROWSER_EXITED.set(false);
+    resize_page(hwnd, &controller.0);
     Ok(controller)
 }
 
@@ -356,7 +467,7 @@ impl Drop for Apartment {
 }
 
 fn with_environment(
-    port: u16,
+    port: impl Into<Option<u16>>,
     title: &str,
     handles: &[HANDLE],
     storage: Option<&Path>,
@@ -384,15 +495,15 @@ fn with_environment(
         fs::create_dir(&path)?;
         path
     };
-    let environment = environment(&path, port, handles)?;
+    let environment = environment(&path, port.into(), handles)?;
     let lifecycle: ICoreWebView2Environment5 = environment.cast()?;
-    let exited = Rc::new(Cell::new(false));
-    let signal = exited.clone();
+    // Until the first controller attaches, a window of draft tabs has no browser to wait for.
+    BROWSER_EXITED.set(true);
     let mut exit_token = 0;
     unsafe {
         lifecycle.add_BrowserProcessExited(
             &BrowserProcessExitedEventHandler::create(Box::new(move |_, _| {
-                signal.set(true);
+                BROWSER_EXITED.set(true);
                 Ok(())
             })),
             &mut exit_token,
@@ -401,7 +512,7 @@ fn with_environment(
     let outcome = run(window.0, &environment);
     CONTROLLER.take();
     tabs::reset();
-    let shutdown = pump(&[], Some(Duration::from_secs(6)), || exited.get());
+    let shutdown = pump(&[], Some(Duration::from_secs(6)), || BROWSER_EXITED.get());
     unsafe {
         lifecycle.remove_BrowserProcessExited(exit_token)?;
     }
@@ -430,7 +541,7 @@ fn session(
 }
 
 pub fn open(
-    start: &crate::renderer::Start,
+    remote: Option<&crate::renderer::Start>,
     handles: &[HANDLE],
     url: &url::Url,
     inbox: &Mailbox,
@@ -442,21 +553,29 @@ pub fn open(
         Some(store) => store.load()?,
         None => Default::default(),
     };
+    let local_title = if profile.is_some() {
+        "Porthole  ·  本机  ·  保留登录"
+    } else {
+        "Porthole  ·  本机  ·  临时浏览"
+    };
     let result = with_environment(
-        start.port,
-        &start.title,
+        remote.map(|start| start.port),
+        remote.map_or(local_title, |start| start.title.as_str()),
         handles,
         path.as_deref(),
         |hwnd, environment| {
             let mut deck = tabs::Deck::new(hwnd, environment, handles, &mut library);
-            deck.bind(start.scope.clone());
+            deck.bind(remote.and_then(|start| start.scope.clone()));
             deck.add(url.clone())?;
-            if start.probe && start.scope.is_none() {
+            if remote.is_some_and(|start| start.probe && start.scope.is_none()) {
                 return deck.probe(&mut report);
             }
-            if !start.probe {
+            if !remote.is_some_and(|start| start.probe) {
                 unsafe {
                     ShowWindow(hwnd, SW_SHOWNORMAL);
+                }
+                if url.as_str() == "about:blank" {
+                    toolbar::draft(hwnd, "");
                 }
             }
             let outcome = deck.run(inbox, report);
@@ -470,6 +589,47 @@ pub fn open(
         store.save(&library)?;
     }
     result
+}
+
+pub fn system(page: &url::Url) -> Result<()> {
+    use windows_sys::Win32::UI::Shell::{
+        ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE, AssocQueryStringW,
+    };
+    if page.as_str() == "about:blank" {
+        // Windows associates the browser with HTTPS, not with the about: scheme.
+        let mut path = vec![0u16; 32768];
+        let mut len = path.len() as u32;
+        let status = unsafe {
+            AssocQueryStringW(
+                ASSOCF_IS_PROTOCOL,
+                ASSOCSTR_EXECUTABLE,
+                wide("https").as_ptr(),
+                wide("open").as_ptr(),
+                path.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        if status != 0 || len < 2 {
+            return Err("无法识别系统默认浏览器，请输入网址后打开".into());
+        }
+        let path = String::from_utf16(&path[..len as usize - 1])?;
+        std::process::Command::new(path)
+            .arg("about:blank")
+            .spawn()?;
+    } else if unsafe {
+        ShellExecuteW(
+            null_mut(),
+            wide("open").as_ptr(),
+            wide(page.as_str()).as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        ) as isize
+    } <= 32
+    {
+        return Err("无法打开系统默认浏览器".into());
+    }
+    Ok(())
 }
 
 pub fn external(
@@ -496,20 +656,8 @@ pub fn external(
                 GetDlgItem(window.0, toolbar::ADDRESS as i32),
                 address.as_ptr(),
             );
-            if ShellExecuteW(
-                window.0,
-                wide("open").as_ptr(),
-                address.as_ptr(),
-                null(),
-                null(),
-                SW_SHOWNORMAL,
-            ) as isize
-                <= 32
-            {
-                return Err("无法打开系统默认浏览器".into());
-            }
         }
-        Ok(())
+        system(&url)
     };
     unsafe {
         ShowWindow(window.0, SW_SHOWNOACTIVATE);

@@ -1,6 +1,39 @@
 use crate::Result;
 use std::net::Ipv6Addr;
 
+/// Accept a missing scheme at the launcher and address bar, before navigation validation.
+pub fn address(raw: &str) -> Result<url::Url> {
+    let raw = raw.trim();
+    if raw
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || raw
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        return page(raw);
+    }
+    let mut url = page(&format!("https://{raw}"))?;
+    let local = match url.host() {
+        Some(url::Host::Domain(name)) => {
+            !name.contains('.')
+                || name.ends_with(".localhost")
+                || name.ends_with(".internal")
+                || name.ends_with(".test")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+        }
+        None => false,
+    };
+    let authority = raw.split(['/', '?', '#']).next().unwrap_or_default();
+    if !authority.ends_with(":443") && (local || url.port().is_some()) {
+        url.set_scheme("http").map_err(|_| "无效地址")?;
+    }
+    Ok(url)
+}
+
 pub fn page(raw: &str) -> Result<url::Url> {
     if raw.len() > 8192 || raw.contains(['\\', ' ']) || raw.chars().any(char::is_control) {
         return Err("无效地址或地址过长".into());
@@ -15,6 +48,14 @@ pub fn page(raw: &str) -> Result<url::Url> {
         return Err("仅支持 HTTP(S) 和有效端口".into());
     }
     Ok(parsed)
+}
+
+// A blank launch creates a draft tab. Web navigation still goes through page().
+pub fn launch_page(raw: &str) -> Result<url::Url> {
+    if raw == "about:blank" {
+        return Ok(url::Url::parse(raw)?);
+    }
+    page(raw)
 }
 
 pub fn destination(raw: &str) -> Result<String> {
@@ -69,6 +110,35 @@ pub fn destination(raw: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_bar_defaults_only_for_typed_hosts() {
+        for (raw, expected) in [
+            (" example.com/docs?q=a#b ", "https://example.com/docs?q=a#b"),
+            ("localhost:3430", "http://localhost:3430/"),
+            ("127.0.0.1:8000/foo", "http://127.0.0.1:8000/foo"),
+            ("[::1]:5173", "http://[::1]:5173/"),
+            ("192.168.1.1", "http://192.168.1.1/"),
+            ("dev.test:443", "https://dev.test/"),
+            ("https://localhost:8443", "https://localhost:8443/"),
+            ("HTTP://example.com", "http://example.com/"),
+        ] {
+            assert_eq!(address(raw).unwrap().as_str(), expected);
+        }
+        assert!(page("localhost:3430").is_err());
+        for raw in [
+            "",
+            "javascript:alert(1)",
+            "file:///x",
+            "ftp://host",
+            "a@b",
+            "a:0",
+            "a b",
+            "//example.com",
+        ] {
+            assert!(address(raw).is_err(), "{raw}");
+        }
+    }
 
     #[test]
     fn retains_origin_and_suffix() {

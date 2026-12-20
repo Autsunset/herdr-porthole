@@ -122,6 +122,10 @@ fn run() -> Result<()> {
         None => (0, command.as_str()),
     };
     let request = match (action, &args[1..]) {
+        ("clear-data", [local, confirm]) if local == "local" && confirm == "confirm" => {
+            println!("{}", profile::clear(Some(&profile::local_key()))?);
+            return Ok(());
+        }
         ("clear-data", [target, identity, confirm]) if confirm == "confirm" => {
             let id = profile::key(identity, target)?;
             println!("{}", profile::clear(Some(&id))?);
@@ -132,17 +136,30 @@ fn run() -> Result<()> {
             return Ok(());
         }
         (
-            "open" | "experimental-open" | "external" | "forward",
+            "open" | "experimental-open" | "external" | "forward" | "local" | "system",
             [target, address, options @ ..],
         ) => {
+            let page = if address.trim().is_empty() && matches!(action, "local" | "open" | "system")
+            {
+                input::launch_page("about:blank")?
+            } else {
+                input::address(address)?
+            };
+            if action == "system" {
+                browser::system(&page)?;
+                println!("{{}}");
+                return Ok(());
+            }
             let mode = match action {
+                "local" => Mode::Direct,
                 "external" => Mode::External,
                 "forward" => Mode::Forward,
                 _ => Mode::Browser,
             };
-            input::destination(target)?;
-            let page = input::page(address)?;
-            if mode == Mode::Browser {
+            if mode != Mode::Direct {
+                input::destination(target)?;
+            }
+            if matches!(mode, Mode::Browser | Mode::Direct) {
                 browser::version().map_err(|error| format!("WEBVIEW2_UNAVAILABLE: {error}"))?;
             } else {
                 route::Kind::local(&page)?;
@@ -156,10 +173,10 @@ fn run() -> Result<()> {
                 target: target.clone(),
                 machine,
                 identity,
-                address: address.clone(),
+                address: page.to_string(),
                 colors: options.first().cloned().unwrap_or_default(),
                 grace,
-                persistent: mode == Mode::Browser
+                persistent: matches!(mode, Mode::Browser | Mode::Direct)
                     && options.get(3).is_some_and(|option| option == "persistent"),
             })
         }
