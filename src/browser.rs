@@ -70,6 +70,31 @@ fn memory_target(web: &ICoreWebView2, level: COREWEBVIEW2_MEMORY_USAGE_TARGET_LE
     }
 }
 
+// DWM can draw the caption buttons without reporting hits after maximization.
+fn maximized_caption_button(hwnd: HWND, point: POINT) -> Option<LRESULT> {
+    let mut window = RECT::default();
+    let mut buttons = RECT::default();
+    unsafe {
+        if GetWindowRect(hwnd, &mut window) == 0
+            || DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_BUTTON_BOUNDS as u32,
+                (&mut buttons as *mut RECT).cast(),
+                size_of::<RECT>() as u32,
+            ) < 0
+        {
+            return None;
+        }
+    }
+    let x = point.x - window.left;
+    let y = point.y - window.top;
+    if !(buttons.left..buttons.right).contains(&x) || !(buttons.top..buttons.bottom).contains(&y) {
+        return None;
+    }
+    let index = 3 * (x - buttons.left) / (buttons.right - buttons.left);
+    Some([HTMINBUTTON, HTMAXBUTTON, HTCLOSE][index as usize] as LRESULT)
+}
+
 // Keep the native resize borders and DWM caption buttons. Only reclaim the title row.
 unsafe fn frame_message(hwnd: HWND, message: u32, key: WPARAM, data: LPARAM) -> Option<LRESULT> {
     unsafe {
@@ -93,16 +118,20 @@ unsafe fn frame_message(hwnd: HWND, message: u32, key: WPARAM, data: LPARAM) -> 
                 Some(0)
             }
             WM_NCHITTEST => {
-                let default = DefWindowProcW(hwnd, message, key, data);
-                if default != HTCLIENT as isize {
-                    return Some(default);
-                }
                 let mut point = POINT {
                     x: data as i16 as i32,
                     y: (data >> 16) as i16 as i32,
                 };
+                let maximized = IsZoomed(hwnd) != 0;
+                if maximized && let Some(button) = maximized_caption_button(hwnd, point) {
+                    return Some(button);
+                }
+                let default = DefWindowProcW(hwnd, message, key, data);
+                if default != HTCLIENT as isize {
+                    return Some(default);
+                }
                 ScreenToClient(hwnd, &mut point);
-                if IsZoomed(hwnd) == 0 && point.y < 5 * GetDpiForWindow(hwnd) as i32 / 96 {
+                if !maximized && point.y < 5 * GetDpiForWindow(hwnd) as i32 / 96 {
                     return Some(HTTOP as isize);
                 }
                 if toolbar::caption(hwnd, point.x, point.y) {

@@ -35,7 +35,7 @@ $target = 'dev-alias'
 
 ```powershell
 .\scripts\package.ps1
-.\tests\package.ps1 -Archive .\dist\herdr-porthole-0.5.0-alpha.4-windows-x64.zip -CheckMod
+.\tests\package.ps1 -Archive .\dist\herdr-porthole-0.5.0-alpha.5-windows-x64.zip -CheckMod
 ```
 
 打包脚本运行 Release 检查，输出 `dist` ZIP 和摘要。GNU 包包含校验过的 `WebView2Loader.dll`，不包含 Runtime。包内有 `SHA256SUMS.txt`、依赖清单、授权文件和用户脚本；不分发个人 `sheet-tabs` 副本、Python 测试夹具、开发工具或用户配置。安装前在新目录解压并核对摘要。`-SkipBuild` 仅供刚验证过本次 Release 构建的开发者使用。

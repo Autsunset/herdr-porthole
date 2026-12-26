@@ -4,7 +4,7 @@
 
 A window into your remote machines.
 
-Windows x64 · `0.5.0-alpha.4`。在 Herdr 里打开本机和远程开发服务、管理 SSH 转发和预览文件。网页使用系统默认浏览器或 Porthole 独立多标签窗口。
+Windows x64 · `0.5.0-alpha.5`。在 Herdr 里打开本机和远程开发服务、管理 SSH 转发和预览文件。网页使用系统默认浏览器或 Porthole 独立多标签窗口。
 
 ## 从哪里打开
 
